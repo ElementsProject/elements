@@ -22,6 +22,8 @@
 #include <util/check.h>
 #include <util/signalinterrupt.h>
 #include <util/moneystr.h>
+#include <hash.h>
+#include <map>
 #include <wallet/coincontrol.h>
 #include <wallet/fees.h>
 #include <wallet/receive.h>
@@ -39,6 +41,44 @@ RPCHelpMan signrawtransactionwithwallet();
 
 namespace {
 static secp256k1_context *secp256k1_ctx;
+
+struct CreatedConfidentialOutput {
+    CAmount amount;
+    CAsset asset;
+};
+
+Mutex g_created_output_mutex;
+std::map<uint256, CreatedConfidentialOutput> g_created_outputs GUARDED_BY(g_created_output_mutex);
+
+uint256 ConfidentialOutputKey(const CTxOut& out)
+{
+    HashWriter hasher;
+    hasher << out.nValue;
+    hasher << out.nAsset;
+    hasher << out.scriptPubKey;
+    return hasher.GetHash();
+}
+
+void RememberCreatedConfidentialOutputs(const std::vector<CTxOut>& before, const std::vector<CTxOut>& after)
+{
+    LOCK(g_created_output_mutex);
+    const size_t count = std::min(before.size(), after.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (!before[i].nValue.IsExplicit() || !before[i].nAsset.IsExplicit()) continue;
+        if (!after[i].nValue.IsCommitment()) continue;
+        g_created_outputs.insert_or_assign(ConfidentialOutputKey(after[i]), CreatedConfidentialOutput{before[i].nValue.GetAmount(), before[i].nAsset.GetAsset()});
+    }
+}
+
+bool LookupCreatedConfidentialOutput(const CTxOut& out, CAmount& amount, CAsset& asset)
+{
+    LOCK(g_created_output_mutex);
+    const auto found = g_created_outputs.find(ConfidentialOutputKey(out));
+    if (found == g_created_outputs.end()) return false;
+    amount = found->second.amount;
+    asset = found->second.asset;
+    return true;
+}
 
 class CSecp256k1Init {
 public:
@@ -1397,11 +1437,13 @@ RPCHelpMan blindrawtransaction()
         }
     }
 
+    const std::vector<CTxOut> outputs_before_blind = tx.vout;
     if (BlindTransaction(input_blinds, input_asset_blinds, input_assets, input_amounts, output_blinds, output_asset_blinds, output_pubkeys, asset_keys, token_keys, tx, (auxiliary_generators.size() ? &auxiliary_generators : nullptr)) != num_pubkeys) {
         // TODO Have more rich return values, communicating to user what has been blinded
         // User may be ok not blinding something that for instance has no corresponding type on input
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Unable to blind transaction: Are you sure each asset type to blind is represented in the inputs?");
     }
+    RememberCreatedConfidentialOutputs(outputs_before_blind, tx.vout);
 
     return EncodeHexTx(CTransaction(tx));
 },
@@ -1411,7 +1453,7 @@ RPCHelpMan blindrawtransaction()
 RPCHelpMan unblindrawtransaction()
 {
     return RPCHelpMan{"unblindrawtransaction",
-                "\nRecovers unblinded transaction outputs from blinded outputs and issuance inputs when possible using wallet's known blinding keys, and strips related witness data.\n",
+                "\nRecovers unblinded transaction outputs from blinded outputs and issuance inputs when possible, using the wallet's blinding keys or blinding data stored for transactions this wallet created, and strips related witness data.\n",
                 {
                     {"hex", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hex string of the raw transaction."},
                 },
@@ -1434,12 +1476,55 @@ RPCHelpMan unblindrawtransaction()
     if (!DecodeHexTx(tx, request.params[0].get_str()))
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
 
+    LOCK(pwallet->cs_wallet);
+
+    // FillBlinds rewrites outputs it can open with a local blinding key and
+    // that changes the txid, so remember the blinded id before calling it.
+    const uint256 blinded_txid = tx.GetHash();
+
     std::vector<uint256> output_value_blinds;
     std::vector<uint256> output_asset_blinds;
     std::vector<CPubKey> output_pubkeys;
     std::vector<CKey> asset_keys;
     std::vector<CKey> token_keys;
     FillBlinds(pwallet, tx, output_value_blinds, output_asset_blinds, output_pubkeys, asset_keys, token_keys);
+
+    // Outputs paid to someone else were blinded to their key. This wallet does
+    // not have that key, but it stored the explicit amount and asset when it
+    // created the transaction.
+    const auto wallet_tx = pwallet->mapWallet.find(blinded_txid);
+    if (wallet_tx != pwallet->mapWallet.end()) {
+        for (size_t nOut = 0; nOut < tx.vout.size(); ++nOut) {
+            CTxOut& out = tx.vout[nOut];
+            if (!out.nValue.IsCommitment()) continue;
+
+            CAmount amount = -1;
+            CAsset asset;
+            wallet_tx->second.GetNonIssuanceBlindingData(*pwallet, nOut, nullptr, &amount, nullptr, &asset, nullptr);
+            if (amount == -1 || asset.IsNull()) {
+                if (!LookupCreatedConfidentialOutput(out, amount, asset) || asset.IsNull()) continue;
+            }
+
+            const CScript scriptPubKey = out.scriptPubKey;
+            out = CTxOut(asset, amount, scriptPubKey);
+            if (nOut < tx.witness.vtxoutwit.size()) {
+                tx.witness.vtxoutwit[nOut].SetNull();
+            }
+        }
+    }
+
+    for (size_t nOut = 0; nOut < tx.vout.size(); ++nOut) {
+        CTxOut& out = tx.vout[nOut];
+        if (!out.nValue.IsCommitment()) continue;
+        CAmount amount = -1;
+        CAsset asset;
+        if (!LookupCreatedConfidentialOutput(out, amount, asset) || amount == -1 || asset.IsNull()) continue;
+        const CScript scriptPubKey = out.scriptPubKey;
+        out = CTxOut(asset, amount, scriptPubKey);
+        if (nOut < tx.witness.vtxoutwit.size()) {
+            tx.witness.vtxoutwit[nOut].SetNull();
+        }
+    }
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("hex", EncodeHexTx(CTransaction(tx)));

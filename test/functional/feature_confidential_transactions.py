@@ -292,6 +292,15 @@ class CTTest (BitcoinTestFramework):
         tx = self.nodes[0].blindrawtransaction(tx)
         tx_signed = self.nodes[0].signrawtransactionwithwallet(tx)
         raw_tx_id = self.nodes[0].sendrawtransaction(tx_signed['hex'])
+
+        # The sender does not hold the recipient blinding key, but it stored
+        # the explicit amounts when it blinded the transaction. The confidential
+        # payment of value3 must come back with an explicit value.
+        sender_unblinded = self.nodes[0].unblindrawtransaction(tx_signed['hex'])['hex']
+        sender_decoded = self.nodes[0].decoderawtransaction(sender_unblinded)
+        sender_values = [Decimal(output['value']) for output in sender_decoded['vout'] if 'value' in output]
+        assert Decimal(value3) in sender_values
+
         self.generate(self.nodes[0], 101)
         self.sync_all()
 
