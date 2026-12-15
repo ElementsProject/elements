@@ -1411,7 +1411,8 @@ RPCHelpMan blindrawtransaction()
 RPCHelpMan unblindrawtransaction()
 {
     return RPCHelpMan{"unblindrawtransaction",
-                "\nRecovers unblinded transaction outputs from blinded outputs and issuance inputs when possible using wallet's known blinding keys, and strips related witness data.\n",
+                "\nRecovers unblinded transaction outputs from blinded outputs and issuance inputs when possible using the wallet's known blinding keys and persisted blinding data for transactions this wallet created, and strips related witness data.\n"
+                "Note that replacing commitments with explicit values and assets changes the returned transaction's txid.\n",
                 {
                     {"hex", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hex string of the raw transaction."},
                 },
@@ -1434,12 +1435,40 @@ RPCHelpMan unblindrawtransaction()
     if (!DecodeHexTx(tx, request.params[0].get_str()))
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
 
+    // FillBlinds rewrites outputs it can open with a local blinding key, which
+    // changes the txid; capture the blinded txid first for mapWallet lookup.
+    const uint256 blinded_txid = tx.GetHash();
+
     std::vector<uint256> output_value_blinds;
     std::vector<uint256> output_asset_blinds;
     std::vector<CPubKey> output_pubkeys;
     std::vector<CKey> asset_keys;
     std::vector<CKey> token_keys;
     FillBlinds(pwallet, tx, output_value_blinds, output_asset_blinds, output_pubkeys, asset_keys, token_keys);
+
+    // Recover confidential outputs this wallet created and sent to third parties
+    // using the persisted blinding data on the wallet transaction.
+    {
+        LOCK(pwallet->cs_wallet);
+        if (const auto it = pwallet->mapWallet.find(blinded_txid); it != pwallet->mapWallet.end()) {
+            const CWalletTx& wtx = it->second;
+            for (size_t nOut = 0; nOut < tx.vout.size(); ++nOut) {
+                CTxOut& out = tx.vout[nOut];
+                if (!out.nValue.IsCommitment()) continue;
+
+                CAmount amount = -1;
+                CAsset asset;
+                wtx.GetNonIssuanceBlindingData(*pwallet, nOut, nullptr, &amount, nullptr, &asset, nullptr);
+                if (amount == -1 || asset.IsNull()) continue;
+
+                const CScript scriptPubKey = out.scriptPubKey;
+                out = CTxOut(asset, amount, scriptPubKey);
+                if (nOut < tx.witness.vtxoutwit.size()) {
+                    tx.witness.vtxoutwit[nOut].SetNull();
+                }
+            }
+        }
+    }
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("hex", EncodeHexTx(CTransaction(tx)));
